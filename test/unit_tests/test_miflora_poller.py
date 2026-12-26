@@ -1,5 +1,7 @@
 """Tests for the miflora_poller module."""
 import unittest
+from unittest import mock
+
 from test import HANDLE_READ_SENSOR_DATA, HANDLE_WRITE_MODE_CHANGE, INVALID_DATA
 from test.helper import ConnectExceptionBackend, MockBackend, RWExceptionBackend
 
@@ -85,6 +87,49 @@ class TestMifloraPoller(unittest.TestCase):
         self.assertEqual(1, len(backend.written_handles))
         self.assertEqual(
             (HANDLE_WRITE_MODE_CHANGE, b"\xA0\x1F"), backend.written_handles[0]
+        )
+
+    def test_mode_change_sleep(self):
+        """Test that a pause is inserted after the mode-change write.
+
+        Some newer sensors (e.g. the 5C:85:7E series) need time to process
+        the mode-change write before the sensor data can be read.
+        """
+        poller = MiFloraPoller(self.TEST_MAC, MockBackend)
+        backend = self._get_backend(poller)
+        backend.set_version(3, 3, 6)
+        backend.expected_write_handles.add(HANDLE_WRITE_MODE_CHANGE)
+
+        events = []
+        original_write = backend.write_handle
+        original_read = backend.read_handle
+
+        def write_handle(handle, value):
+            events.append(("write", handle))
+            return original_write(handle, value)
+
+        def read_handle(handle):
+            if handle == HANDLE_READ_SENSOR_DATA:
+                events.append(("read", handle))
+            return original_read(handle)
+
+        backend.write_handle = write_handle
+        backend.read_handle = read_handle
+
+        with mock.patch("miflora.miflora_poller.time.sleep") as sleep:
+            sleep.side_effect = lambda _: events.append(("sleep", None))
+            self.assertAlmostEqual(
+                backend.temperature, poller.parameter_value(MI_TEMPERATURE), delta=0.11
+            )
+
+        sleep.assert_called_once_with(1)
+        self.assertEqual(
+            [
+                ("write", HANDLE_WRITE_MODE_CHANGE),
+                ("sleep", None),
+                ("read", HANDLE_READ_SENSOR_DATA),
+            ],
+            events,
         )
 
     def test_invalid_data_old(self):
